@@ -8,19 +8,26 @@ Usage:
 
 Example:
   bash scripts/deploy-linux-proxy.sh --proxy 127.0.0.1:7890 --dir /home/git/Bili-SyncPlay
+  bash scripts/deploy-linux-proxy.sh --proxy socks5://127.0.0.1:7890 --branch main
 
 All options after --proxy are passed to scripts/deploy-linux.sh.
+Proxy formats: HOST:PORT, http://HOST:PORT, https://HOST:PORT, socks5://HOST:PORT
 USAGE
 }
 
 PROXY_URL="${PROXY_URL:-}"
-DEPLOY_SCRIPT_URL="${DEPLOY_SCRIPT_URL:-https://raw.githubusercontent.com/tionmon/Bili-SyncPlay/main/scripts/deploy-linux.sh}"
+NO_PROXY_VALUE="${NO_PROXY_VALUE:-127.0.0.1,localhost,::1}"
+DEPLOY_SCRIPT_URL="${DEPLOY_SCRIPT_URL:-https://raw.githubusercontent.com/tionmon/Bili-SyncPlay-one/main/scripts/deploy-linux.sh}"
 ARGS=()
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --proxy)
       PROXY_URL="${2:?Missing value for --proxy}"
+      shift 2
+      ;;
+    --no-proxy)
+      NO_PROXY_VALUE="${2:?Missing value for --no-proxy}"
       shift 2
       ;;
     -h|--help)
@@ -48,10 +55,11 @@ export http_proxy="${PROXY_URL}"
 export https_proxy="${PROXY_URL}"
 export HTTP_PROXY="${PROXY_URL}"
 export HTTPS_PROXY="${PROXY_URL}"
-export no_proxy="${no_proxy:-127.0.0.1,localhost,::1}"
+export no_proxy="${no_proxy:-${NO_PROXY_VALUE}}"
 export NO_PROXY="${NO_PROXY:-${no_proxy}}"
 
 printf '[deploy] Using proxy: %s\n' "${PROXY_URL}"
+printf '[deploy] NO_PROXY: %s\n' "${NO_PROXY}"
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd || pwd)"
 LOCAL_DEPLOY_SCRIPT="${SCRIPT_DIR}/deploy-linux.sh"

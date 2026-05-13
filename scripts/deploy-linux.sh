@@ -2,13 +2,16 @@
 set -Eeuo pipefail
 
 REPO_URL="${REPO_URL:-https://github.com/tionmon/Bili-SyncPlay.git}"
+REPO_BRANCH="${REPO_BRANCH:-main}"
 DEPLOY_DIR="${DEPLOY_DIR:-/home/git/Bili-SyncPlay}"
 SERVICE_NAME="${SERVICE_NAME:-bili-syncplay}"
 SERVICE_USER="${SERVICE_USER:-bili-syncplay}"
+SERVICE_GROUP="${SERVICE_GROUP:-${SERVICE_USER}}"
 PORT="${PORT:-8787}"
 INSTANCE_ID="${INSTANCE_ID:-room-node-a}"
 REDIS_URL="${REDIS_URL:-redis://127.0.0.1:6379}"
 ROOM_STORE_PROVIDER="${ROOM_STORE_PROVIDER:-redis}"
+INSTALL_REDIS="${INSTALL_REDIS:-true}"
 NODE_MAJOR="${NODE_MAJOR:-22}"
 ALLOWED_ORIGINS="${ALLOWED_ORIGINS:-chrome-extension://lbmckljnginagfabglpfdepofoglfdkj,chrome-extension://cpgcalajpoihfgfeidmnijcdimnjniam}"
 
@@ -20,19 +23,25 @@ Usage:
 Options:
   --dir PATH                 Deploy directory. Default: /home/git/Bili-SyncPlay
   --repo URL                 Git repository URL. Default: https://github.com/tionmon/Bili-SyncPlay.git
+  --branch NAME              Git branch to clone or checkout. Default: main
   --port PORT                Service port. Default: 8787
   --allowed-origins VALUE    Comma-separated Origin allowlist. Default allows the
                              published Chrome/Edge extension ids. Example:
                              chrome-extension://<extension-id>,https://sync.example.com
   --memory                   Use in-memory room store instead of Redis
+  --skip-redis               Do not install or start local redis-server
+  --redis-url URL            Redis URL. Default: redis://127.0.0.1:6379
   --service-name NAME        systemd service name. Default: bili-syncplay
   --service-user NAME        Linux service user. Default: bili-syncplay
+  --service-group NAME       Linux service group. Default: same as --service-user
   --instance-id ID           Server instance id. Default: room-node-a
+  --node-major VERSION       Node.js major version installed through NodeSource. Default: 22
   -h, --help                 Show this help
 
 Environment variables with the same names are also supported:
-  REPO_URL DEPLOY_DIR PORT ALLOWED_ORIGINS ROOM_STORE_PROVIDER REDIS_URL
-  SERVICE_NAME SERVICE_USER INSTANCE_ID NODE_MAJOR
+  REPO_URL REPO_BRANCH DEPLOY_DIR PORT ALLOWED_ORIGINS ROOM_STORE_PROVIDER
+  INSTALL_REDIS REDIS_URL SERVICE_NAME SERVICE_USER SERVICE_GROUP INSTANCE_ID
+  NODE_MAJOR
 USAGE
 }
 
@@ -81,6 +90,10 @@ parse_args() {
         REPO_URL="${2:?Missing value for --repo}"
         shift 2
         ;;
+      --branch)
+        REPO_BRANCH="${2:?Missing value for --branch}"
+        shift 2
+        ;;
       --port)
         PORT="${2:?Missing value for --port}"
         shift 2
@@ -91,6 +104,15 @@ parse_args() {
         ;;
       --memory)
         ROOM_STORE_PROVIDER="memory"
+        INSTALL_REDIS="false"
+        shift
+        ;;
+      --skip-redis)
+        INSTALL_REDIS="false"
+        shift
+        ;;
+      --redis-url)
+        REDIS_URL="${2:?Missing value for --redis-url}"
         shift
         ;;
       --service-name)
@@ -99,10 +121,21 @@ parse_args() {
         ;;
       --service-user)
         SERVICE_USER="${2:?Missing value for --service-user}"
+        if [[ "${SERVICE_GROUP}" == "bili-syncplay" ]]; then
+          SERVICE_GROUP="${SERVICE_USER}"
+        fi
+        shift 2
+        ;;
+      --service-group)
+        SERVICE_GROUP="${2:?Missing value for --service-group}"
         shift 2
         ;;
       --instance-id)
         INSTANCE_ID="${2:?Missing value for --instance-id}"
+        shift 2
+        ;;
+      --node-major)
+        NODE_MAJOR="${2:?Missing value for --node-major}"
         shift 2
         ;;
       -h|--help)
@@ -143,7 +176,7 @@ install_nodejs() {
   if command -v node >/dev/null 2>&1; then
     local current_major
     current_major="$(node -p 'process.versions.node.split(".")[0]' 2>/dev/null || true)"
-    if [[ "${current_major}" -ge 18 ]]; then
+    if [[ "${current_major}" =~ ^[0-9]+$ ]] && [[ "${current_major}" -ge 18 ]]; then
       log "Node.js $(node -v) is already installed."
       return
     fi
@@ -159,6 +192,10 @@ install_redis_if_needed() {
     log "Skipping Redis because --memory was selected."
     return
   fi
+  if [[ "${INSTALL_REDIS}" != "true" ]]; then
+    log "Skipping local Redis installation. Make sure REDIS_URL is reachable: ${REDIS_URL}"
+    return
+  fi
 
   log "Installing and enabling Redis."
   as_root apt-get install -y redis-server
@@ -172,11 +209,12 @@ prepare_deploy_dir() {
   if [[ -d "${DEPLOY_DIR}/.git" ]]; then
     log "Repository already exists, pulling latest code."
     as_root git -c "safe.directory=${DEPLOY_DIR}" -C "${DEPLOY_DIR}" fetch --all --prune
+    as_root git -c "safe.directory=${DEPLOY_DIR}" -C "${DEPLOY_DIR}" checkout "${REPO_BRANCH}"
     as_root git -c "safe.directory=${DEPLOY_DIR}" -C "${DEPLOY_DIR}" pull --ff-only
   elif [[ -e "${DEPLOY_DIR}" ]] && [[ -n "$(find "${DEPLOY_DIR}" -mindepth 1 -maxdepth 1 2>/dev/null)" ]]; then
     fail "${DEPLOY_DIR} exists but is not an empty git repository."
   else
-    as_root git clone "${REPO_URL}" "${DEPLOY_DIR}"
+    as_root git clone --branch "${REPO_BRANCH}" "${REPO_URL}" "${DEPLOY_DIR}"
   fi
 }
 
@@ -187,13 +225,21 @@ build_project() {
 }
 
 create_service_user() {
+  if getent group "${SERVICE_GROUP}" >/dev/null 2>&1; then
+    log "Service group ${SERVICE_GROUP} already exists."
+  else
+    log "Creating service group ${SERVICE_GROUP}."
+    as_root groupadd --system "${SERVICE_GROUP}"
+  fi
+
   if id "${SERVICE_USER}" >/dev/null 2>&1; then
     log "Service user ${SERVICE_USER} already exists."
+    as_root usermod -a -G "${SERVICE_GROUP}" "${SERVICE_USER}"
   else
     log "Creating service user ${SERVICE_USER}."
-    as_root useradd --system --home "${DEPLOY_DIR}" --shell /usr/sbin/nologin "${SERVICE_USER}"
+    as_root useradd --system --gid "${SERVICE_GROUP}" --home "${DEPLOY_DIR}" --shell /usr/sbin/nologin "${SERVICE_USER}"
   fi
-  as_root chown -R "${SERVICE_USER}:${SERVICE_USER}" "${DEPLOY_DIR}"
+  as_root chown -R "${SERVICE_USER}:${SERVICE_GROUP}" "${DEPLOY_DIR}"
 }
 
 write_environment_file() {
@@ -257,7 +303,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 User=${SERVICE_USER}
-Group=${SERVICE_USER}
+Group=${SERVICE_GROUP}
 WorkingDirectory=${DEPLOY_DIR}
 EnvironmentFile=/etc/${SERVICE_NAME}/server.env
 ExecStart=/usr/bin/node ${DEPLOY_DIR}/server/dist/index.js
